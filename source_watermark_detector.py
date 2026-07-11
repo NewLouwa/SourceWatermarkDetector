@@ -134,6 +134,8 @@ def _native_settings():
                 v = bool(v)
             elif isinstance(d, int):
                 v = int(v)
+            elif isinstance(d, float):
+                v = float(v)
             else:
                 v = str(v)
         except (TypeError, ValueError):
@@ -445,8 +447,10 @@ def action_task_scan(args):
 
     limit = cfg["max_items_per_run"] or None
     scenes = _enumerate_targets(sc, "scene", checked_tag_id, cfg["force_rescan"], limit)
-    images = _enumerate_targets(sc, "image", checked_tag_id, cfg["force_rescan"],
-                                 (limit - len(scenes)) if limit else None)
+    # Remaining image budget; 0 must mean "skip images", not "unlimited".
+    img_limit = max(0, limit - len(scenes)) if limit else None
+    images = ([] if img_limit == 0 else
+              _enumerate_targets(sc, "image", checked_tag_id, cfg["force_rescan"], img_limit))
     total = len(scenes) + len(images)
     if total == 0:
         _plog("i", "Nothing to scan (no Studio-less, unchecked items).")

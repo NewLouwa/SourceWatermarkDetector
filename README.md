@@ -51,7 +51,7 @@ without review:
 1. **Scan for source watermarks (dry-run)** — read-only pass over every scene and image
    that has **no Studio**. For images it OCRs the bottom-right corner (plus a full-width
    bottom strip as fallback), 3× upscaled, normal + inverted (light or dark watermarks).
-   For scenes it extracts two frames (40% / 60–80% of duration) and runs the same analysis.
+   For scenes it extracts two frames (at 40% and 80% of the duration) and runs the same analysis.
    OCR text is fuzzy-matched against known sources (OnlyFans, ManyVids, Fansly,
    JustForFans, LoyalFans, Fanhouse, Patreon, Chaturbate — tolerant of OCR typos like
    `0nlyfans`/`Llyfans`), and a creator handle is extracted from `@handle`,
