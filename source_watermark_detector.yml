@@ -1,6 +1,6 @@
 name: Source Watermark Detector
-description: "OCR-scans images and scene video frames for a bottom-right watermark/caption (OnlyFans, ManyVids, Fansly, ...) and attributes the Studio for files with no Studio set. Pure Python + tesseract inside the container - no Windows OCR involved. Two-step: Scan tags candidates, Apply assigns the Studio."
-version: 0.1.0
+description: "OCR-scans images and scene video frames for a bottom-right watermark/caption (OnlyFans, ManyVids, Fansly, ...) and attributes the Studio - and the Performer when the creator handle resolves against your performers or a configured stash-box (StashDB, TPDB). Runs entirely inside the Stash environment using tesseract OCR. Two-step: Scan tags candidates for review, Apply assigns Studio/Performer."
+version: 0.2.0
 exec:
   - python
   - "{pluginDir}/source_watermark_detector.py"
@@ -9,6 +9,14 @@ settings:
   min_confidence:
     displayName: Match confidence threshold
     description: "Fuzzy-match ratio (0-1) required to accept an OCR'd word as a known source keyword. Lower = more matches but more false positives. Default 0.72."
+    type: NUMBER
+  detect_performers:
+    displayName: Detect performers
+    description: "Resolve the creator handle (what's behind the slash) to a Performer via your local performers (name, aliases, social links) and the stash-boxes configured in Stash (StashDB, TPDB). Default on."
+    type: BOOLEAN
+  performer_confidence:
+    displayName: Performer match confidence
+    description: "Fuzzy-match ratio (0-1) for handle-to-performer matching. Default 0.85."
     type: NUMBER
   force_rescan:
     displayName: Force rescan
@@ -28,10 +36,10 @@ settings:
     type: STRING
 tasks:
   - name: "Scan for source watermarks (dry-run)"
-    description: "Read-only OCR pass over scenes/images with no Studio. Tags matches 'Detected Source: <Studio>' for review and everything scanned 'Source Scan: Checked'. Never sets Studio directly — review/correct/delete tags in Stash, then run Apply."
+    description: "Read-only OCR pass over scenes/images with no Studio. Tags matches 'Detected Source: <Studio>' (and 'Detected Performer: <Name>' when the handle resolves) for review, and everything scanned 'Source Scan: Checked'. Never sets Studio/Performer directly - review/correct/delete tags in Stash, then run Apply."
     defaultArgs:
       action: task_scan
   - name: "Apply detected sources"
-    description: "For every 'Detected Source: <Studio>' tag still present: finds/creates that Studio and assigns it to the tagged items (only if they still have no Studio), then deletes the tag. Delete a 'Detected Source: ...' tag first to reject it before applying."
+    description: "For every pending detection tag: finds/creates the Studio (assigned only to items still without one) or Performer (added, never replacing existing ones), then deletes the tag. Delete a detection tag first to reject it before applying."
     defaultArgs:
       action: task_apply

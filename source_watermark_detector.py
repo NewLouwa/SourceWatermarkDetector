@@ -2,28 +2,31 @@
 """Source Watermark Detector — Stash plugin backend.
 
 OCR-scans images and scene video frames for a bottom-right watermark/caption
-(OnlyFans, ManyVids, Fansly, ...) and attributes the Studio for files Stash
-has no Studio for. Runs entirely IN the Stash container: OCR is the Alpine
-`tesseract-ocr` package via `pytesseract` (no Windows OCR, no host script —
-this is the native-Stash-resource replacement for the old winocr helper).
+(OnlyFans, ManyVids, Fansly, ...) and attributes the Studio — and, when the
+handle behind the slash can be resolved, the Performer — for files Stash has
+no Studio for. Runs entirely inside the Stash environment: OCR is tesseract
+driven by pytesseract, video frames come from the ffmpeg Stash already ships,
+and all reads/writes go through Stash's GraphQL API. No external services
+except the stash-box endpoints you have already configured in Stash.
 
 Two-step, non-destructive by design:
     task_scan   Read-only OCR pass. Tags matches "Detected Source: <Studio>"
-                and every scanned item "Source Scan: Checked" (so reruns skip
-                already-scanned files). Never touches Studio.
-    task_apply  For every "Detected Source: <Studio>" tag: find/create that
-                Studio, assign it to the tagged scenes/images (only if they
-                still have no Studio), then delete the tag.
+                (and "Detected Performer: <Name>" when the handle resolves
+                against your local performers or a configured stash-box) and
+                every scanned item "Source Scan: Checked" (so reruns skip
+                already-scanned files). Never touches Studio or Performer.
+    task_apply  For every pending detection tag: find/create the Studio or
+                Performer, assign it to the tagged items, delete the tag.
 
-Review happens natively in Stash: filter by a "Detected Source: ..." tag,
-rename/delete the tag to correct or discard it, before running Apply.
+Review happens natively in Stash: filter by a detection tag, rename/delete
+the tag to correct or discard it, before running Apply.
 
 --- Stash plugin contract (interface: raw) -------------------------------
 Stash invokes `python source_watermark_detector.py` and writes a JSON
 payload on stdin: {"args": {"action": "...", ...}, "server_connection": {...}}
 We dispatch on args["action"] and print {"output": ..., "error": ...} to
 stdout, always exiting 0 (errors surface through runPluginOperation's
-GraphQL error channel, same contract as PartialDupChecker / MEGA Import).
+GraphQL error channel).
 """
 
 import difflib
@@ -35,23 +38,27 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PLUGIN_ID = "source_watermark_detector"
 LOG_PREFIX = "[srcwm]"
 CHECKED_TAG = "Source Scan: Checked"
 DETECTED_PREFIX = "Detected Source: "
+DETECTED_PERF_PREFIX = "Detected Performer: "
+USER_AGENT = f"stash-plugin-{PLUGIN_ID}/{VERSION}"
 
 _SERVER_CONNECTION = None
 
 
 # --------------------------------------------------------------------------- #
-# Result encoding + logging (same protocol as partialdup.py)
+# Result encoding + logging
 # --------------------------------------------------------------------------- #
 def _log(msg):
     print(f"{LOG_PREFIX} {msg}", file=sys.stderr, flush=True)
 
 
 def _plog(level, msg):
+    """Stash plugin-log protocol on stderr: SOH<level>STX<message>.
+    Drives the Tasks log + progress bar (level 'p' = progress 0..1)."""
     try:
         sys.stderr.write("\x01%s\x02%s\n" % (level, msg))
         sys.stderr.flush()
@@ -74,7 +81,7 @@ class SwdError(Exception):
 
 
 # --------------------------------------------------------------------------- #
-# GraphQL bridge to Stash (same pattern as partialdup.py / MEGA Import)
+# GraphQL bridge to Stash
 # --------------------------------------------------------------------------- #
 def _gql(server_connection, query, variables=None):
     import requests
@@ -107,6 +114,8 @@ def _gql_data(server_connection, query, variables=None):
 # --------------------------------------------------------------------------- #
 DEFAULT_CONFIG = {
     "min_confidence": 0.72,     # fuzzy-match ratio to accept a source keyword
+    "detect_performers": True,  # resolve handles to performers (local + stash-box)
+    "performer_confidence": 0.85,  # fuzzy ratio for handle -> performer matching
     "force_rescan": False,      # ignore the "Source Scan: Checked" tag
     "max_items_per_run": 0,     # 0 = unlimited; cap for a first trial run
     "ffmpeg_path": "",
@@ -156,33 +165,44 @@ def _get_config():
 KNOWN_SOURCES = {
     "OnlyFans": ["onlyfans", "0nlyfans", "onlyfams", "onlyfas", "llyfans",
                  "nlyfans", "yfans", "only fans", "fansonly"],
-    "ManyVids": ["manyvids", "many vids", "mvids", "manyvid"],
-    "Fansly": ["fansly", "fans1y", "fanslγ"],
-    "JustForFans": ["justforfans", "just for fans", "jff"],
+    "ManyVids": ["manyvids", "many vids", "mvids", "manyvid", "manyvidspremium"],
+    "Fansly": ["fansly", "fans1y"],
+    "JustForFans": ["justforfans", "just for fans"],
     "LoyalFans": ["loyalfans", "loyal fans"],
     "Fanhouse": ["fanhouse", "fan house"],
     "Patreon": ["patreon"],
     "Chaturbate": ["chaturbate"],
-    "ManyVids Premium": ["manyvidspremium"],
 }
+
+# Variants shorter than this are ignored entirely — trigram-sized variants
+# fire on OCR letter salad ("jff" matched random noise at confidence 1.0).
+_MIN_VARIANT_LEN = 5
 
 
 def _match_source(text, min_confidence):
-    """Best (source_name, confidence, matched_variant) in normalized OCR text, or None."""
+    """Best (source_name, confidence, matched_variant) in OCR text, or None.
+
+    Dense-substring pass runs longest-variant-first across ALL sources so a
+    more specific variant always beats a shorter one it contains.
+    """
     if not text:
         return None
     dense = re.sub(r"\s+", "", text)
     tokens = [t.strip(".,:;|•·-_") for t in text.split() if len(t.strip(".,:;|•·-_")) >= 4]
+
+    pairs = [(name, v) for name, variants in KNOWN_SOURCES.items() for v in variants
+             if len(v.replace(" ", "")) >= _MIN_VARIANT_LEN]
+    pairs.sort(key=lambda p: len(p[1].replace(" ", "")), reverse=True)
+
     best = None
-    for name, variants in KNOWN_SOURCES.items():
-        for variant in variants:
-            v_dense = variant.replace(" ", "")
-            if v_dense and v_dense in dense:
-                return (name, 1.0, variant)
-            for tok in tokens:
-                ratio = difflib.SequenceMatcher(None, v_dense, tok).ratio()
-                if ratio >= min_confidence and (best is None or ratio > best[1]):
-                    best = (name, ratio, variant)
+    for name, variant in pairs:
+        v_dense = variant.replace(" ", "")
+        if v_dense in dense:
+            return (name, 1.0, variant)
+        for tok in tokens:
+            ratio = difflib.SequenceMatcher(None, v_dense, tok).ratio()
+            if ratio >= min_confidence and (best is None or ratio > best[1]):
+                best = (name, ratio, variant)
     return best
 
 
@@ -220,7 +240,189 @@ def _consolidate_handle(canonical, source_name, handle):
 
 
 # --------------------------------------------------------------------------- #
-# OCR (tesseract via apk + pytesseract; no Windows OCR)
+# Performer resolution: handle -> performer name
+# (local performers first, then the stash-boxes configured in Stash)
+# --------------------------------------------------------------------------- #
+def _norm_key(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+# Hosts whose URL path ends in a creator handle worth comparing against.
+_SOCIAL_HOSTS = (
+    "onlyfans.com", "fansly.com", "manyvids.com", "justfor.fans",
+    "instagram.com", "twitter.com", "x.com", "tiktok.com", "snapchat.com",
+    "threads.com", "linktr.ee", "youtube.com", "facebook.com", "patreon.com",
+    "chaturbate.com", "loyalfans.com",
+)
+
+
+def _url_handle(url):
+    """Normalized handle from a social URL's last path segment, or None."""
+    m = re.match(r"https?://(?:www\.)?([^/?#]+)/+([^?#]+)", (url or "").strip().lower())
+    if not m:
+        return None
+    host, path = m.groups()
+    if not any(host == h or host.endswith("." + h) for h in _SOCIAL_HOSTS):
+        return None
+    segs = [s for s in path.split("/") if s]
+    if not segs:
+        return None
+    return _norm_key(segs[-1].lstrip("@")) or None
+
+
+def _performer_keys(name, aliases, urls):
+    """Set of normalized match keys for one performer."""
+    keys = {_norm_key(name)}
+    for a in aliases or []:
+        keys.add(_norm_key(a))
+    for u in urls or []:
+        h = _url_handle(u)
+        if h:
+            keys.add(h)
+    keys.discard("")
+    return keys
+
+
+def _load_local_performers(sc):
+    """[{name, keys}] for every performer in the local Stash."""
+    try:
+        data = _gql_data(sc, "query{findPerformers(filter:{per_page:-1})"
+                             "{performers{name alias_list urls}}}")
+    except Exception as e:
+        _plog("w", f"could not load local performers: {e}")
+        return []
+    out = []
+    for p in (data.get("findPerformers") or {}).get("performers") or []:
+        out.append({"name": p["name"],
+                    "keys": _performer_keys(p["name"], p.get("alias_list"), p.get("urls"))})
+    return out
+
+
+def _load_stash_boxes(sc):
+    """The stash-box endpoints (StashDB, TPDB, ...) configured in Stash."""
+    try:
+        data = _gql_data(sc, "query{configuration{general{stashBoxes{endpoint api_key name}}}}")
+        return ((data.get("configuration") or {}).get("general") or {}).get("stashBoxes") or []
+    except Exception as e:
+        _plog("w", f"could not read stash-box config: {e}")
+        return []
+
+
+def _match_keys(handle_key, keys, min_ratio):
+    """(matched, ratio): exact key hit or best fuzzy ratio above threshold."""
+    if handle_key in keys:
+        return True, 1.0
+    best = 0.0
+    for k in keys:
+        r = difflib.SequenceMatcher(None, handle_key, k).ratio()
+        if r > best:
+            best = r
+    return best >= min_ratio, best
+
+
+# Creator-page URL patterns per source — an exact URL hit on a stash-box is
+# the most reliable identification there is. (ManyVids profile URLs are
+# numeric ids, so no template for it.)
+_SOURCE_URL_TEMPLATES = {
+    "OnlyFans": "https://onlyfans.com/{h}",
+    "Fansly": "https://fansly.com/{h}",
+    "JustForFans": "https://justfor.fans/{h}",
+    "LoyalFans": "https://www.loyalfans.com/{h}",
+    "Patreon": "https://www.patreon.com/{h}",
+    "Chaturbate": "https://chaturbate.com/{h}",
+}
+
+
+def _box_gql(box, query, variables):
+    """One GraphQL call to a stash-box; parsed dict or None on any failure."""
+    import requests
+
+    try:
+        r = requests.post(
+            box["endpoint"],
+            json={"query": query, "variables": variables},
+            headers={"Content-Type": "application/json",
+                     "ApiKey": box.get("api_key") or "",
+                     "User-Agent": USER_AGENT},
+            timeout=20,
+        )
+        data = r.json()
+    except Exception as e:
+        _plog("w", f"stash-box {box.get('name') or box.get('endpoint')}: {type(e).__name__}: {e}")
+        return None
+    if not isinstance(data, dict) or data.get("errors"):
+        return None
+    return data.get("data") or {}
+
+
+def _stashbox_by_url(box, url):
+    """Performer name whose stash-box record carries exactly this URL, or None."""
+    # page is Int! on TPDB's stash-box implementation — always send it.
+    data = _box_gql(box,
+        "query($u:String!){queryPerformers(input:{url:$u, page:1, per_page:5})"
+        "{performers{name}}}", {"u": url})
+    perfs = ((data or {}).get("queryPerformers") or {}).get("performers") or []
+    return perfs[0]["name"] if perfs else None
+
+
+def _stashbox_search(box, term):
+    """searchPerformer on one stash-box; [{name, keys}] or [] on any failure."""
+    data = _box_gql(box,
+        "query($t:String!){searchPerformer(term:$t,limit:10){name aliases urls{url}}}",
+        {"t": term})
+    out = []
+    for p in (data or {}).get("searchPerformer") or []:
+        urls = [u.get("url") for u in p.get("urls") or []]
+        out.append({"name": p["name"],
+                    "keys": _performer_keys(p["name"], p.get("aliases"), urls)})
+    return out
+
+
+def _resolve_performer(source, handle, local_performers, boxes, min_ratio, cache):
+    """Performer display name for a creator handle, or None.
+
+    Cascade: local performers (name/alias/social-URL keys) -> stash-boxes,
+    where an exact creator-page URL hit wins outright and a name search over
+    the handle (dense + spaced variants) is the fallback.
+    """
+    key = _norm_key(handle)
+    if not key or len(key) < 3:
+        return None
+    if key in cache:
+        return cache[key]
+
+    result, best = None, 0.0
+    for p in local_performers:
+        ok, ratio = _match_keys(key, p["keys"], min_ratio)
+        if ok and ratio > best:
+            result, best = p["name"], ratio
+
+    if result is None and boxes:
+        template = _SOURCE_URL_TEMPLATES.get(source)
+        terms = [handle]
+        spaced = re.sub(r"[._]+", " ", handle).strip()
+        if spaced and spaced != handle:
+            terms.append(spaced)
+        for box in boxes:
+            if template:
+                name = _stashbox_by_url(box, template.format(h=handle))
+                if name:
+                    result = name
+                    break
+            for term in terms:
+                for p in _stashbox_search(box, term):
+                    ok, ratio = _match_keys(key, p["keys"], min_ratio)
+                    if ok and ratio > best:
+                        result, best = p["name"], ratio
+            if result:
+                break  # first box with a hit wins (StashDB before TPDB)
+
+    cache[key] = result
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# OCR (tesseract via pytesseract)
 # --------------------------------------------------------------------------- #
 def _tesseract_available():
     return shutil.which("tesseract") is not None
@@ -280,7 +482,8 @@ def _scan_image(path, cfg):
                 if m:
                     name, conf, variant = m
                     handle = _extract_handle(text, variant)
-                    return {"source": name, "confidence": conf, "handle": handle, "text": text.strip()}
+                    return {"source": name, "confidence": conf, "handle": handle,
+                            "text": text.strip()}
     finally:
         im.close()
     return None
@@ -322,8 +525,7 @@ def _scan_video(path, cfg):
         _plog("w", "ffmpeg/ffprobe not found; skipping video scan")
         return None
     duration = _probe_duration(ffprobe, path)
-    fracs = (0.4, 0.8) if duration else None
-    positions = [duration * f for f in fracs] if fracs else [3.0, 8.0]
+    positions = [duration * f for f in (0.4, 0.8)] if duration else [3.0, 8.0]
     tmpdir = tempfile.mkdtemp(prefix="srcwm_")
     try:
         for i, ts in enumerate(positions):
@@ -363,19 +565,45 @@ def _find_or_create_studio(sc, name):
     return (data.get("studioCreate") or {}).get("id")
 
 
-def _bulk_tag(sc, kind, item_id, tag_ids, mode="ADD"):
-    field = "bulkSceneUpdate" if kind == "scene" else "bulkImageUpdate"
+def _find_or_create_performer(sc, name):
+    """Performer id by exact name, then exact alias, else create."""
+    data = _gql_data(sc,
+        "query($n:String!){findPerformers(performer_filter:{name:{value:$n,modifier:EQUALS}})"
+        "{performers{id}}}", {"n": name})
+    perfs = (data.get("findPerformers") or {}).get("performers") or []
+    if perfs:
+        return perfs[0]["id"]
+    data = _gql_data(sc,
+        "query($n:String!){findPerformers(performer_filter:{aliases:{value:$n,modifier:EQUALS}})"
+        "{performers{id}}}", {"n": name})
+    perfs = (data.get("findPerformers") or {}).get("performers") or []
+    if perfs:
+        return perfs[0]["id"]
+    data = _gql_data(sc, "mutation($n:String!){performerCreate(input:{name:$n}){id}}", {"n": name})
+    return (data.get("performerCreate") or {}).get("id")
+
+
+def _bulk_update_ids(sc, kind, item_ids, field, ids, mode="ADD"):
+    """bulk{Scene,Image}Update with a BulkUpdateIds field (tag_ids/performer_ids)."""
+    mut = "bulkSceneUpdate" if kind == "scene" else "bulkImageUpdate"
     itype = "BulkSceneUpdateInput" if kind == "scene" else "BulkImageUpdateInput"
     _gql_data(sc,
-        f"mutation($i:{itype}!){{{field}(input:$i){{id}}}}",
-        {"i": {"ids": [str(item_id)], "tag_ids": {"mode": mode, "ids": [str(t) for t in tag_ids]}}})
+        f"mutation($i:{itype}!){{{mut}(input:$i){{id}}}}",
+        {"i": {"ids": [str(i) for i in item_ids],
+               field: {"mode": mode, "ids": [str(x) for x in ids]}}})
 
 
 def _enumerate_targets(sc, kind, checked_tag_id, force_rescan, limit):
-    """Page findScenes/findImages: no Studio, (optionally) not yet Checked."""
+    """Page findScenes/findImages: no Studio, (optionally) not yet Checked.
+
+    Images may be video clips (Stash image clips are .mp4/.webm files whose
+    visual file is a VideoFile) — those get is_video=True and are scanned via
+    frame extraction like scenes.
+    """
     query_name = "findScenes" if kind == "scene" else "findImages"
     file_field = ("files { path }" if kind == "scene"
-                  else "visual_files { ... on ImageFile { path } }")
+                  else "visual_files { __typename ... on ImageFile { path } "
+                       "... on VideoFile { path } }")
     query = f"""
     query($page:Int!, $filter:{"SceneFilterType" if kind=="scene" else "ImageFilterType"}!) {{
       {query_name}(filter:{{per_page:200, page:$page, sort:"id", direction:ASC}}, {"scene_filter" if kind=="scene" else "image_filter"}:$filter) {{
@@ -397,8 +625,9 @@ def _enumerate_targets(sc, kind, checked_tag_id, force_rescan, limit):
             break
         for it in items:
             files = it.get("files") if kind == "scene" else it.get("visual_files")
-            path = (files or [{}])[0].get("path")
-            out.append({"id": it["id"], "path": path})
+            f0 = (files or [{}])[0]
+            is_video = kind == "scene" or f0.get("__typename") == "VideoFile"
+            out.append({"id": it["id"], "path": f0.get("path"), "is_video": is_video})
             if limit and len(out) >= limit:
                 return out
         if len(items) < 200:
@@ -408,10 +637,11 @@ def _enumerate_targets(sc, kind, checked_tag_id, force_rescan, limit):
 
 
 def _load_canonical_handles(sc):
-    """{'OnlyFans': ['haileyrose', ...], ...} parsed from existing detection/studio names."""
+    """{'OnlyFans': ['examplecreator', ...], ...} from existing detection/studio names."""
     canonical = {}
     data = _gql_data(sc,
-        "query($p:String!){findTags(tag_filter:{name:{value:$p,modifier:MATCHES_REGEX}}){tags{name}}}",
+        "query($p:String!){findTags(filter:{per_page:-1},"
+        "tag_filter:{name:{value:$p,modifier:MATCHES_REGEX}}){tags{name}}}",
         {"p": "^" + re.escape(DETECTED_PREFIX)})
     for t in (data.get("findTags") or {}).get("tags") or []:
         _register_canonical(canonical, t["name"][len(DETECTED_PREFIX):])
@@ -427,6 +657,28 @@ def _register_canonical(canonical, studio_name):
         canonical.setdefault(m.group(1), []).append(m.group(2))
 
 
+def _find_pending_tags(sc, prefix):
+    data = _gql_data(sc,
+        "query($p:String!){findTags(filter:{per_page:-1},"
+        "tag_filter:{name:{value:$p,modifier:MATCHES_REGEX}}){tags{id name}}}",
+        {"p": "^" + re.escape(prefix)})
+    return (data.get("findTags") or {}).get("tags") or []
+
+
+def _items_with_tag(sc, kind, tag_id, only_studioless):
+    query_name = "findScenes" if kind == "scene" else "findImages"
+    field = "scenes" if kind == "scene" else "images"
+    fkey = "scene_filter" if kind == "scene" else "image_filter"
+    flt = "{tags:{value:[$t],modifier:INCLUDES}"
+    if only_studioless:
+        flt += ", studios:{value:[],modifier:IS_NULL}"
+    flt += "}"
+    q = (f'query($t:ID!){{{query_name}(filter:{{per_page:-1}}, {fkey}:{flt}) '
+         f'{{{field} {{id}}}}}}')
+    block = _gql_data(sc, q, {"t": str(tag_id)}).get(query_name) or {}
+    return [it["id"] for it in block.get(field) or []]
+
+
 # --------------------------------------------------------------------------- #
 # Tasks
 # --------------------------------------------------------------------------- #
@@ -435,8 +687,9 @@ def action_task_scan(args):
         raise SwdError("no server_connection (run inside Stash)")
     if not _tesseract_available():
         raise SwdError(
-            "tesseract binary not found in the container. Rebuild the image with "
-            "`apk add tesseract-ocr tesseract-ocr-data-eng` and `pip install pytesseract`."
+            "tesseract binary not found. Install it next to Stash (e.g. on the "
+            "official Docker image: `apk add tesseract-ocr tesseract-ocr-data-eng` "
+            "and `pip install pytesseract`)."
         )
     sc = _SERVER_CONNECTION
     cfg = _get_config()
@@ -444,6 +697,9 @@ def action_task_scan(args):
 
     checked_tag_id = _find_or_create_tag(sc, CHECKED_TAG)
     canonical = _load_canonical_handles(sc)
+    local_performers = _load_local_performers(sc) if cfg["detect_performers"] else []
+    boxes = _load_stash_boxes(sc) if cfg["detect_performers"] else []
+    perf_cache = {}
 
     limit = cfg["max_items_per_run"] or None
     scenes = _enumerate_targets(sc, "scene", checked_tag_id, cfg["force_rescan"], limit)
@@ -454,84 +710,114 @@ def action_task_scan(args):
     total = len(scenes) + len(images)
     if total == 0:
         _plog("i", "Nothing to scan (no Studio-less, unchecked items).")
-        return {"scanned": 0, "matches": 0}
+        return {"scanned": 0, "matches": 0, "performers": 0}
 
-    done, matches = 0, 0
+    done, matches, perf_matches = 0, 0, 0
     for kind, items in (("scene", scenes), ("image", images)):
         for it in items:
             done += 1
-            path = it["path"]
-            det = None
-            if path and os.path.exists(path):
-                det = _scan_video(path, cfg) if kind == "scene" else _scan_image(path, cfg)
-            elif path:
-                _plog("w", f"{kind} {it['id']}: file not found on disk: {path}")
-
-            tag_ids = [checked_tag_id]
-            if det:
-                handle = _consolidate_handle(canonical, det["source"], det["handle"])
-                studio_name = f'{det["source"]} ({handle})' if handle else det["source"]
-                tag_ids.append(_find_or_create_tag(sc, DETECTED_PREFIX + studio_name))
-                matches += 1
-                _plog("i", f'{kind} {it["id"]}: {studio_name} (conf {det["confidence"]:.2f}) '
-                           f'from "{det["text"][:60].strip()}"')
+            # Per-item isolation: one corrupt file, OCR crash or transient
+            # GraphQL/transport error must never abort a multi-hour run.
             try:
-                _bulk_tag(sc, kind, it["id"], tag_ids, mode="ADD")
-            except SwdError as e:
-                _plog("w", f"{kind} {it['id']}: failed to tag: {e}")
+                path = it["path"]
+                det = None
+                if path and os.path.exists(path):
+                    det = _scan_video(path, cfg) if it["is_video"] else _scan_image(path, cfg)
+                elif path:
+                    _plog("w", f"{kind} {it['id']}: file not found on disk: {path}")
+
+                tag_ids = [checked_tag_id]
+                if det:
+                    handle = _consolidate_handle(canonical, det["source"], det["handle"])
+                    studio_name = f'{det["source"]} ({handle})' if handle else det["source"]
+                    tag_ids.append(_find_or_create_tag(sc, DETECTED_PREFIX + studio_name))
+                    matches += 1
+                    log_line = f'{kind} {it["id"]}: {studio_name} (conf {det["confidence"]:.2f})'
+                    if handle and cfg["detect_performers"]:
+                        perf = _resolve_performer(det["source"], handle,
+                                                  local_performers, boxes,
+                                                  cfg["performer_confidence"], perf_cache)
+                        if perf:
+                            tag_ids.append(_find_or_create_tag(
+                                sc, DETECTED_PERF_PREFIX + perf))
+                            perf_matches += 1
+                            log_line += f" — performer: {perf}"
+                    _plog("i", log_line)
+                _bulk_update_ids(sc, kind, [it["id"]], "tag_ids", tag_ids, mode="ADD")
+            except Exception as e:
+                _plog("w", f"{kind} {it['id']}: failed: {type(e).__name__}: {e}")
 
             if done % 25 == 0 or done == total:
-                _plog("i", f"{done}/{total} scanned, {matches} matches so far")
+                _plog("i", f"{done}/{total} scanned, {matches} source / "
+                           f"{perf_matches} performer matches")
             _progress(done / total)
 
-    return {"scanned": total, "matches": matches}
+    return {"scanned": total, "matches": matches, "performers": perf_matches}
 
 
 def action_task_apply(args):
     if not _SERVER_CONNECTION:
         raise SwdError("no server_connection (run inside Stash)")
     sc = _SERVER_CONNECTION
-    _plog("i", "Applying detected sources still tagged 'Detected Source: ...'...")
+    _plog("i", "Applying pending detections...")
 
-    data = _gql_data(sc,
-        "query($p:String!){findTags(tag_filter:{name:{value:$p,modifier:MATCHES_REGEX}}){tags{id name}}}",
-        {"p": "^" + re.escape(DETECTED_PREFIX)})
-    tags = (data.get("findTags") or {}).get("tags") or []
-    if not tags:
-        _plog("i", "No pending 'Detected Source: ...' tags — nothing to apply.")
-        return {"studios": 0, "scenes": 0, "images": 0}
+    studio_tags = _find_pending_tags(sc, DETECTED_PREFIX)
+    perf_tags = _find_pending_tags(sc, DETECTED_PERF_PREFIX)
+    if not studio_tags and not perf_tags:
+        _plog("i", "No pending detection tags — nothing to apply.")
+        return {"studios": 0, "performers": 0, "scenes": 0, "images": 0}
 
-    studios_done, scenes_done, images_done = 0, 0, 0
-    for i, tag in enumerate(tags):
-        studio_name = tag["name"][len(DETECTED_PREFIX):]
-        studio_id = _find_or_create_studio(sc, studio_name)
-        studios_done += 1
+    total = len(studio_tags) + len(perf_tags)
+    studios_done = perfs_done = scenes_done = images_done = step = 0
 
-        for kind, query_name, field, update_mut, itype in (
-            ("scene", "findScenes", "scenes", "sceneUpdate", "SceneUpdateInput"),
-            ("image", "findImages", "images", "imageUpdate", "ImageUpdateInput"),
-        ):
-            ftype = "SceneFilterType" if kind == "scene" else "ImageFilterType"
-            fkey = "scene_filter" if kind == "scene" else "image_filter"
-            q = (f'query($t:ID!){{{query_name}(filter:{{per_page:-1}}, {fkey}:'
-                 f'{{tags:{{value:[$t],modifier:INCLUDES}}, studios:{{value:[],modifier:IS_NULL}}}}) '
-                 f'{{{field} {{id}}}}}}')
-            block = _gql_data(sc, q, {"t": str(tag["id"])}).get(query_name) or {}
-            items = block.get(field) or []
-            for it in items:
-                _gql_data(sc,
-                    f"mutation($i:{itype}!){{{update_mut}(input:$i){{id}}}}",
-                    {"i": {"id": it["id"], "studio_id": studio_id}})
+    for tag in studio_tags:
+        step += 1
+        try:
+            studio_name = tag["name"][len(DETECTED_PREFIX):]
+            studio_id = _find_or_create_studio(sc, studio_name)
+            for kind in ("scene", "image"):
+                # Studio is exclusive: only set it where none exists yet.
+                ids = _items_with_tag(sc, kind, tag["id"], only_studioless=True)
+                mut = "sceneUpdate" if kind == "scene" else "imageUpdate"
+                itype = "SceneUpdateInput" if kind == "scene" else "ImageUpdateInput"
+                for iid in ids:
+                    _gql_data(sc,
+                        f"mutation($i:{itype}!){{{mut}(input:$i){{id}}}}",
+                        {"i": {"id": iid, "studio_id": studio_id}})
                 if kind == "scene":
-                    scenes_done += 1
+                    scenes_done += len(ids)
                 else:
-                    images_done += 1
+                    images_done += len(ids)
+            _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": tag["id"]})
+            studios_done += 1
+            _plog("i", f'applied studio "{studio_name}"')
+        except Exception as e:
+            _plog("w", f'tag "{tag["name"]}": failed: {type(e).__name__}: {e}')
+        _progress(step / total)
 
-        _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": tag["id"]})
-        _plog("i", f'applied "{studio_name}" ({scenes_done + images_done} items so far)')
-        _progress((i + 1) / len(tags))
+    for tag in perf_tags:
+        step += 1
+        try:
+            perf_name = tag["name"][len(DETECTED_PERF_PREFIX):]
+            perf_id = _find_or_create_performer(sc, perf_name)
+            for kind in ("scene", "image"):
+                # Performers are additive (ADD mode) — safe on any item.
+                ids = _items_with_tag(sc, kind, tag["id"], only_studioless=False)
+                if ids:
+                    _bulk_update_ids(sc, kind, ids, "performer_ids", [perf_id], mode="ADD")
+                if kind == "scene":
+                    scenes_done += len(ids)
+                else:
+                    images_done += len(ids)
+            _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": tag["id"]})
+            perfs_done += 1
+            _plog("i", f'applied performer "{perf_name}"')
+        except Exception as e:
+            _plog("w", f'tag "{tag["name"]}": failed: {type(e).__name__}: {e}')
+        _progress(step / total)
 
-    return {"studios": studios_done, "scenes": scenes_done, "images": images_done}
+    return {"studios": studios_done, "performers": perfs_done,
+            "scenes": scenes_done, "images": images_done}
 
 
 ACTIONS = {
