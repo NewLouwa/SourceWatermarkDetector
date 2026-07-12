@@ -1,0 +1,140 @@
+/* Source Watermark Detector — UI styles. Scoped to .swd-* so nothing leaks into
+   Stash's theme. Colors inherit from Stash (transparent backgrounds + currentColor)
+   so it works in both light and dark themes. */
+
+.swd-page {
+  padding: 1.25rem 1.5rem;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+.swd-header h3 { margin: 0 0 .25rem; display: flex; align-items: center; gap: .5rem; }
+.swd-sub { opacity: .75; font-size: .9rem; margin-bottom: 1rem; }
+
+.swd-toolbar {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  margin-bottom: 1rem;
+  flex-wrap: wrap;
+}
+.swd-spacer { flex: 1 1 auto; }
+.swd-progress { display: inline-flex; align-items: center; gap: .4rem; font-size: .9rem; opacity: .85; }
+
+.swd-error {
+  margin: .5rem 0;
+  padding: .5rem .75rem;
+  border-radius: .25rem;
+  background: rgba(220, 53, 69, .15);
+  color: #ff8a93;
+  font-size: .9rem;
+}
+.swd-warn {
+  margin: .5rem 0 1rem;
+  padding: .5rem .75rem;
+  border-radius: .25rem;
+  background: rgba(255, 193, 7, .15);
+  color: #ffd868;
+  font-size: .9rem;
+}
+.swd-warn code { background: rgba(0,0,0,.25); padding: 0 .3rem; border-radius: .2rem; }
+
+/* stats strip */
+.swd-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: .6rem;
+  margin-bottom: 1.25rem;
+}
+.swd-stat {
+  border: 1px solid rgba(128, 128, 128, .25);
+  border-radius: .4rem;
+  padding: .6rem .8rem;
+  background: rgba(128, 128, 128, .06);
+}
+.swd-stat-val { font-size: 1.6rem; font-weight: 700; line-height: 1.1; }
+.swd-stat-lbl { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; opacity: .7; }
+.swd-stat-sub { font-size: .74rem; opacity: .55; margin-top: .15rem; }
+
+/* review sections + cards */
+.swd-section { margin-bottom: 1.5rem; }
+.swd-section h4 { font-size: 1rem; opacity: .85; margin-bottom: .6rem; }
+.swd-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: .75rem;
+}
+.swd-card {
+  border: 1px solid rgba(88, 166, 255, .35);
+  border-radius: .5rem;
+  padding: .7rem .8rem;
+  background: rgba(88, 166, 255, .05);
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+}
+.swd-card-perf { border-color: rgba(63, 185, 80, .35); background: rgba(63, 185, 80, .05); }
+.swd-card-head { display: flex; align-items: center; gap: .5rem; }
+.swd-card-title {
+  font-weight: 600;
+  font-size: .95rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swd-edit { flex: 1 1 auto; }
+.swd-card-count { font-size: .82rem; opacity: .8; }
+.swd-card-count .swd-sub { opacity: .6; }
+
+.swd-thumbs {
+  display: flex;
+  gap: .25rem;
+  overflow-x: auto;
+  padding-bottom: .15rem;
+}
+.swd-thumb {
+  height: 60px;
+  width: auto;
+  border-radius: .25rem;
+  object-fit: cover;
+  background: rgba(0, 0, 0, .3);
+  flex: 0 0 auto;
+}
+
+.swd-card-actions { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: auto; }
+
+.swd-empty {
+  padding: 2.5rem 1rem;
+  text-align: center;
+  opacity: .6;
+  border: 1px dashed rgba(128, 128, 128, .3);
+  border-radius: .5rem;
+}
+
+/* panels (help / settings) */
+.swd-panel {
+  border: 1px solid rgba(128, 128, 128, .25);
+  border-radius: .4rem;
+  padding: .75rem 1rem;
+  margin-bottom: 1rem;
+  background: rgba(128, 128, 128, .05);
+}
+.swd-panel-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: .6rem; }
+.swd-set-actions { display: flex; align-items: center; gap: .5rem; }
+.swd-set-msg { font-size: .8rem; color: #3fb950; }
+.swd-help-sec { margin-bottom: .75rem; }
+.swd-help-sec h4 { font-size: .9rem; margin-bottom: .2rem; }
+.swd-help-sec p { font-size: .85rem; opacity: .8; margin: 0; }
+.swd-note { font-size: .8rem; opacity: .6; margin: .5rem 0 0; }
+
+.swd-set-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: .6rem 1rem;
+}
+.swd-set-field { display: flex; flex-direction: column; gap: .2rem; font-size: .85rem; }
+.swd-set-lbl { font-weight: 600; opacity: .85; }
+.swd-set-help { font-size: .74rem; opacity: .55; }
+
+/* nav menu entry (matches Stash's nav-link) */
+.swd-menu-link { display: flex; align-items: center; gap: .5rem; cursor: pointer; }
+.swd-menu-label { margin-left: .1rem; }

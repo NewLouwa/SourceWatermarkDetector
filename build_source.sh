@@ -20,7 +20,7 @@ mkdir -p dist
 # NOTE: never ship a `manifest` file in the zip — Stash's package manager writes
 # its own manifest into the install dir to track the package; shipping one breaks
 # the install. Files go at the archive ROOT (Stash extracts into plugins/<id>/).
-FILES="source_watermark_detector.yml source_watermark_detector.py README.md LICENSE"
+FILES="source_watermark_detector.yml source_watermark_detector.py source_watermark_detector.js source_watermark_detector.css README.md LICENSE"
 
 # Probe for a WORKING python: on Windows a `python3` PATH entry may be the fake
 # Microsoft Store alias that exists but cannot run anything.

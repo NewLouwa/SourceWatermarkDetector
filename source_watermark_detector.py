@@ -38,7 +38,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 PLUGIN_ID = "source_watermark_detector"
 LOG_PREFIX = "[srcwm]"
 CHECKED_TAG = "Source Scan: Checked"
@@ -769,6 +769,47 @@ def action_task_scan(args):
     return {"scanned": total, "matches": matches, "performers": perf_matches}
 
 
+def _apply_studio_tag(sc, tag):
+    """Assign the tag's Studio to its still-Studio-less items, delete the tag.
+    Returns (scenes_done, images_done)."""
+    studio_name = tag["name"][len(DETECTED_PREFIX):]
+    studio_id = _find_or_create_studio(sc, studio_name)
+    scenes_done = images_done = 0
+    for kind in ("scene", "image"):
+        # Studio is exclusive: only set it where none exists yet. One bulk
+        # mutation per kind (scalar studio_id) — not N per-item updates.
+        ids = _items_with_tag(sc, kind, tag["id"], only_studioless=True)
+        if ids:
+            mut = "bulkSceneUpdate" if kind == "scene" else "bulkImageUpdate"
+            itype = "BulkSceneUpdateInput" if kind == "scene" else "BulkImageUpdateInput"
+            _gql_data(sc, f"mutation($i:{itype}!){{{mut}(input:$i){{id}}}}",
+                      {"i": {"ids": [str(i) for i in ids], "studio_id": str(studio_id)}})
+        if kind == "scene":
+            scenes_done += len(ids)
+        else:
+            images_done += len(ids)
+    _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": tag["id"]})
+    return scenes_done, images_done
+
+
+def _apply_performer_tag(sc, tag):
+    """Add the tag's Performer to its items (never replacing), delete the tag.
+    Returns (scenes_done, images_done)."""
+    perf_name = tag["name"][len(DETECTED_PERF_PREFIX):]
+    perf_id = _find_or_create_performer(sc, perf_name)
+    scenes_done = images_done = 0
+    for kind in ("scene", "image"):
+        ids = _items_with_tag(sc, kind, tag["id"], only_studioless=False)
+        if ids:
+            _bulk_update_ids(sc, kind, ids, "performer_ids", [perf_id], mode="ADD")
+        if kind == "scene":
+            scenes_done += len(ids)
+        else:
+            images_done += len(ids)
+    _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": tag["id"]})
+    return scenes_done, images_done
+
+
 def action_task_apply(args):
     if not _SERVER_CONNECTION:
         raise SwdError("no server_connection (run inside Stash)")
@@ -787,26 +828,11 @@ def action_task_apply(args):
     for tag in studio_tags:
         step += 1
         try:
-            studio_name = tag["name"][len(DETECTED_PREFIX):]
-            studio_id = _find_or_create_studio(sc, studio_name)
-            for kind in ("scene", "image"):
-                # Studio is exclusive: only set it where none exists yet. One
-                # bulk mutation per kind (scalar studio_id) — not N per-item
-                # updates — so a creator with hundreds of files is one round-trip.
-                ids = _items_with_tag(sc, kind, tag["id"], only_studioless=True)
-                if ids:
-                    mut = "bulkSceneUpdate" if kind == "scene" else "bulkImageUpdate"
-                    itype = "BulkSceneUpdateInput" if kind == "scene" else "BulkImageUpdateInput"
-                    _gql_data(sc,
-                        f"mutation($i:{itype}!){{{mut}(input:$i){{id}}}}",
-                        {"i": {"ids": [str(i) for i in ids], "studio_id": str(studio_id)}})
-                if kind == "scene":
-                    scenes_done += len(ids)
-                else:
-                    images_done += len(ids)
-            _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": tag["id"]})
+            s, i = _apply_studio_tag(sc, tag)
+            scenes_done += s
+            images_done += i
             studios_done += 1
-            _plog("i", f'applied studio "{studio_name}"')
+            _plog("i", f'applied studio "{tag["name"][len(DETECTED_PREFIX):]}"')
         except Exception as e:
             _plog("w", f'tag "{tag["name"]}": failed: {type(e).__name__}: {e}')
         _progress(step / total)
@@ -814,20 +840,11 @@ def action_task_apply(args):
     for tag in perf_tags:
         step += 1
         try:
-            perf_name = tag["name"][len(DETECTED_PERF_PREFIX):]
-            perf_id = _find_or_create_performer(sc, perf_name)
-            for kind in ("scene", "image"):
-                # Performers are additive (ADD mode) — safe on any item.
-                ids = _items_with_tag(sc, kind, tag["id"], only_studioless=False)
-                if ids:
-                    _bulk_update_ids(sc, kind, ids, "performer_ids", [perf_id], mode="ADD")
-                if kind == "scene":
-                    scenes_done += len(ids)
-                else:
-                    images_done += len(ids)
-            _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": tag["id"]})
+            s, i = _apply_performer_tag(sc, tag)
+            scenes_done += s
+            images_done += i
             perfs_done += 1
-            _plog("i", f'applied performer "{perf_name}"')
+            _plog("i", f'applied performer "{tag["name"][len(DETECTED_PERF_PREFIX):]}"')
         except Exception as e:
             _plog("w", f'tag "{tag["name"]}": failed: {type(e).__name__}: {e}')
         _progress(step / total)
@@ -836,9 +853,145 @@ def action_task_apply(args):
             "scenes": scenes_done, "images": images_done}
 
 
+# --------------------------------------------------------------------------- #
+# Interactive operations (called synchronously from the plugin UI page via
+# runPluginOperation — they return data, they don't run in the Job Queue)
+# --------------------------------------------------------------------------- #
+def _find_tag_id(sc, name):
+    data = _gql_data(sc,
+        "query($n:String!){findTags(tag_filter:{name:{value:$n,modifier:EQUALS}}){tags{id}}}",
+        {"n": name})
+    tags = (data.get("findTags") or {}).get("tags") or []
+    return tags[0]["id"] if tags else None
+
+
+def _tag_items_summary(sc, kind, tag_id, sample=4):
+    """(count, [sample ids]) for items carrying the tag."""
+    query_name = "findScenes" if kind == "scene" else "findImages"
+    field = "scenes" if kind == "scene" else "images"
+    fkey = "scene_filter" if kind == "scene" else "image_filter"
+    q = (f"query($t:ID!,$n:Int!){{{query_name}(filter:{{per_page:$n}}, "
+         f"{fkey}:{{tags:{{value:[$t],modifier:INCLUDES}}}}){{count {field}{{id}}}}}}")
+    block = _gql_data(sc, q, {"t": str(tag_id), "n": sample}).get(query_name) or {}
+    return block.get("count", 0), [it["id"] for it in block.get(field) or []]
+
+
+def _studioless_count(sc, kind, checked_tag_id, unscanned_only):
+    query_name = "findScenes" if kind == "scene" else "findImages"
+    fkey = "scene_filter" if kind == "scene" else "image_filter"
+    flt = '{studios:{value:[],modifier:IS_NULL}'
+    if unscanned_only and checked_tag_id:
+        flt += f', tags:{{value:["{checked_tag_id}"],modifier:EXCLUDES}}'
+    flt += "}"
+    q = f"query{{{query_name}(filter:{{per_page:1}}, {fkey}:{flt}){{count}}}}"
+    return (_gql_data(sc, q).get(query_name) or {}).get("count", 0)
+
+
+def op_stats(args):
+    sc = _SERVER_CONNECTION
+    checked_id = _find_tag_id(sc, CHECKED_TAG)
+    checked = 0
+    if checked_id:
+        cs, _ = _tag_items_summary(sc, "scene", checked_id, 1)
+        ci, _ = _tag_items_summary(sc, "image", checked_id, 1)
+        checked = cs + ci
+    return {
+        "studioless_scenes": _studioless_count(sc, "scene", checked_id, False),
+        "studioless_images": _studioless_count(sc, "image", checked_id, False),
+        "unscanned_scenes": _studioless_count(sc, "scene", checked_id, True),
+        "unscanned_images": _studioless_count(sc, "image", checked_id, True),
+        "checked": checked,
+        "pending_sources": len(_find_pending_tags(sc, DETECTED_PREFIX)),
+        "pending_performers": len(_find_pending_tags(sc, DETECTED_PERF_PREFIX)),
+        "tesseract": _tesseract_available(),
+    }
+
+
+def op_pending(args):
+    """Every pending detection tag with counts + a few sample item ids for
+    thumbnails, so the UI can render a review card per detection."""
+    sc = _SERVER_CONNECTION
+    limit = int(args.get("limit") or 300)
+    out = []
+    for kind_tag, prefix in (("source", DETECTED_PREFIX),
+                             ("performer", DETECTED_PERF_PREFIX)):
+        for tag in _find_pending_tags(sc, prefix):
+            sc_count, sc_ids = _tag_items_summary(sc, "scene", tag["id"])
+            im_count, im_ids = _tag_items_summary(sc, "image", tag["id"])
+            out.append({
+                "tag_id": tag["id"], "kind": kind_tag,
+                "label": tag["name"][len(prefix):],
+                "scene_count": sc_count, "image_count": im_count,
+                "scene_ids": sc_ids, "image_ids": im_ids,
+            })
+            if len(out) >= limit:
+                break
+    out.sort(key=lambda d: (d["kind"] != "source",
+                            -(d["scene_count"] + d["image_count"])))
+    return {"pending": out, "count": len(out)}
+
+
+def op_reject(args):
+    sc = _SERVER_CONNECTION
+    tid = args.get("tag_id")
+    if not tid:
+        raise SwdError("reject: missing tag_id")
+    _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": str(tid)})
+    return {"ok": True}
+
+
+def op_rename(args):
+    """Rename a detection tag, preserving its 'Detected Source/Performer: ' prefix."""
+    sc = _SERVER_CONNECTION
+    tid = args.get("tag_id")
+    label = (args.get("label") or "").strip()
+    if not tid or not label:
+        raise SwdError("rename: need tag_id and label")
+    data = _gql_data(sc, "query($i:ID!){findTag(id:$i){id name}}", {"i": str(tid)})
+    cur = ((data.get("findTag") or {}).get("name")) or ""
+    prefix = (DETECTED_PREFIX if cur.startswith(DETECTED_PREFIX)
+              else DETECTED_PERF_PREFIX if cur.startswith(DETECTED_PERF_PREFIX) else "")
+    if not prefix:
+        raise SwdError("rename: not a detection tag")
+    new_name = prefix + label
+    _gql_data(sc,
+        "mutation($i:ID!,$n:String!){tagUpdate(input:{id:$i,name:$n}){id name}}",
+        {"i": str(tid), "n": new_name})
+    return {"ok": True, "name": new_name}
+
+
+def op_apply_one(args):
+    sc = _SERVER_CONNECTION
+    tid = str(args.get("tag_id") or "")
+    if not tid:
+        raise SwdError("apply_one: missing tag_id")
+    data = _gql_data(sc, "query($i:ID!){findTag(id:$i){id name}}", {"i": tid})
+    name = ((data.get("findTag") or {}).get("name")) or ""
+    if name.startswith(DETECTED_PREFIX):
+        s, i = _apply_studio_tag(sc, {"id": tid, "name": name})
+        return {"ok": True, "kind": "studio", "scenes": s, "images": i}
+    if name.startswith(DETECTED_PERF_PREFIX):
+        s, i = _apply_performer_tag(sc, {"id": tid, "name": name})
+        return {"ok": True, "kind": "performer", "scenes": s, "images": i}
+    raise SwdError("apply_one: not a detection tag")
+
+
+def _require_conn(fn):
+    def wrapped(args):
+        if not _SERVER_CONNECTION:
+            raise SwdError("no server_connection (run inside Stash)")
+        return fn(args)
+    return wrapped
+
+
 ACTIONS = {
     "task_scan": action_task_scan,
     "task_apply": action_task_apply,
+    "stats": _require_conn(op_stats),
+    "pending": _require_conn(op_pending),
+    "reject": _require_conn(op_reject),
+    "rename": _require_conn(op_rename),
+    "apply_one": _require_conn(op_apply_one),
 }
 
 
