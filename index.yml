@@ -2,8 +2,8 @@
   name: Source Watermark Detector
   metadata:
     description: OCR-scans images and scene video frames for a bottom-right watermark/caption (OnlyFans, ManyVids, Fansly, ...) and attributes the Studio - and the Performer when the creator handle resolves via your performers or a configured stash-box (StashDB, TPDB). Two-step - Scan tags candidates for review, Apply assigns them.
-  version: "0.2.0-20260712-044709"
-  date: "2026-07-12 04:47:09"
+  version: "0.3.0-20260712-144924"
+  date: "2026-07-12 14:49:24"
   path: source_watermark_detector.zip
-  sha256: 0f0c7246eeef21730651054ac1f26cc2677d10188ae46e6d4a13c4af007d77c3
+  sha256: 4f4fc829e740332638b044a0eba5ad1e85d7fe98efdcd954c0017521656f831e
   requires: []
