@@ -1,6 +1,6 @@
 name: Source Watermark Detector
 description: "OCR-scans images and scene video frames for a bottom-right watermark/caption (OnlyFans, ManyVids, Fansly, ...) and attributes the Studio - and the Performer when the creator handle resolves against your performers or a configured stash-box (StashDB, TPDB). Runs entirely inside the Stash environment using tesseract OCR. Review page in the top bar: scan, review detections with thumbnails, apply/reject per source."
-version: 0.3.0
+version: 0.3.1
 exec:
   - python
   - "{pluginDir}/source_watermark_detector.py"

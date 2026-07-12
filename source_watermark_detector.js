@@ -131,6 +131,7 @@
     const [cfg, setCfg] = React.useState(null);       // saved plugin settings
     const [draft, setDraft] = React.useState({});
     const [cfgMsg, setCfgMsg] = React.useState(null);
+    const [minItems, setMinItems] = React.useState(1); // hide detections below this
     const aliveRef = React.useRef(true);
 
     const runOp = React.useCallback(async (action, extra) => {
@@ -233,6 +234,15 @@
       try { await runOp("task_apply"); await reload(); }
       catch (ex) { setErr(ex.message || String(ex)); } finally { setBusy(false); }
     };
+    const rejectBelow = async (n) => {
+      if (!window.confirm(
+        `Reject every detection with fewer than ${n} item(s)?\n` +
+        "These are mostly OCR-noise (garbled 1-item handles). This discards the " +
+        "detection tags; nothing is assigned and no media is touched.")) return;
+      setBusy(true); setErr(null);
+      try { await runOp("reject_below", { min_items: n }); await reload(); }
+      catch (ex) { setErr(ex.message || String(ex)); } finally { setBusy(false); }
+    };
 
     const cfgVal = (f) => f.k in draft ? draft[f.k]
       : (cfg && cfg[f.k] != null ? cfg[f.k] : f.def);
@@ -257,8 +267,11 @@
     };
 
     const running = !!job;
-    const sources = pending.filter((d) => d.kind === "source");
-    const performers = pending.filter((d) => d.kind === "performer");
+    const total = (d) => d.scene_count + d.image_count;
+    const shown = pending.filter((d) => total(d) >= minItems);
+    const belowCount = pending.length - shown.length;
+    const sources = shown.filter((d) => d.kind === "source");
+    const performers = shown.filter((d) => d.kind === "performer");
     const st = stats || {};
     const remaining = (st.unscanned_scenes || 0) + (st.unscanned_images || 0);
 
@@ -290,6 +303,14 @@
         e(Button, { size: "sm", variant: "outline-secondary", onClick: reload, disabled: busy }, "Refresh"),
         pending.length ? e(Button, { variant: "success", size: "sm", disabled: busy, onClick: applyAll },
           busy ? "Working..." : `Apply all (${pending.length})`) : null,
+        pending.length ? e("span", { className: "swd-minfilter", title: "Hide detections with fewer than N items (mostly OCR noise)" },
+          "Min items ",
+          e(Form.Control, { type: "number", size: "sm", min: 1, className: "swd-min-input",
+            value: minItems, onChange: (ev) => setMinItems(Math.max(1, parseInt(ev.target.value, 10) || 1)) })) : null,
+        (minItems > 1 && belowCount > 0)
+          ? e(Button, { size: "sm", variant: "outline-danger", disabled: busy,
+              onClick: () => rejectBelow(minItems) },
+              `Reject ${belowCount} below ${minItems}`) : null,
         e("span", { className: "swd-spacer" }),
         e(Button, { size: "sm", variant: showSettings ? "secondary" : "outline-secondary",
           onClick: () => setShowSettings((v) => !v) }, e(Icon, { icon: FA.faCog || FA.faGear }), " Settings"),
@@ -337,6 +358,9 @@
         ? e("div", { className: "swd-empty" }, running
             ? "Scanning... detections will appear here."
             : "No pending detections. Run a scan to find source watermarks.")
+        : shown.length === 0
+        ? e("div", { className: "swd-empty" },
+            `All ${pending.length} detection(s) are below the Min items filter (${minItems}). Lower it to review them.`)
         : e(React.Fragment, null,
             sources.length ? e("div", { className: "swd-section" },
               e("h4", null, `Studios (${sources.length})`),
@@ -371,5 +395,5 @@
     });
   } catch (ex) { console.error(`${LOG} menu patch failed`, ex); }
 
-  console.log(`${LOG} plugin loaded (v0.3.0)`);
+  console.log(`${LOG} plugin loaded (v0.3.1)`);
 })();

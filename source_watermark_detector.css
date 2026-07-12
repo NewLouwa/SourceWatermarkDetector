@@ -19,6 +19,8 @@
 }
 .swd-spacer { flex: 1 1 auto; }
 .swd-progress { display: inline-flex; align-items: center; gap: .4rem; font-size: .9rem; opacity: .85; }
+.swd-minfilter { display: inline-flex; align-items: center; gap: .35rem; font-size: .82rem; opacity: .8; }
+.swd-min-input { width: 4.5rem; display: inline-block; }
 
 .swd-error {
   margin: .5rem 0;

@@ -38,7 +38,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PLUGIN_ID = "source_watermark_detector"
 LOG_PREFIX = "[srcwm]"
 CHECKED_TAG = "Source Scan: Checked"
@@ -207,23 +207,65 @@ def _match_source(text, min_confidence):
 
 
 _HANDLE_RE = re.compile(r"@([a-z0-9_.]{3,30})")
+_MIN_HANDLE_LEN = 4
+# Tokens that are never a creator handle — domain/platform noise the OCR grabs
+# out of "onlyfans.com/..." (or reads the platform name itself as the handle).
+_JUNK_HANDLES = {
+    "com", "www", "net", "org", "http", "https", "the", "vip", "free",
+    "fans", "onlyfans", "official", "real", "content", "page", "link",
+}
 
 
-def _extract_handle(text, matched_variant):
-    """Best-effort handle/username near the matched source keyword."""
+def _clean_handle(handle, source_name):
+    """Sanitize an OCR'd handle; return a clean handle or None if it's junk.
+
+    Junk (drop -> the detection becomes the generic source, not a poubelle
+    studio): too short, a domain/platform token, or itself a misread of the
+    platform name (0nlvfans, onlyfanb, ewdvfans, 4onlyfa.ns.com...)."""
+    if not handle:
+        return None
+    variants = KNOWN_SOURCES.get(source_name, [])
+    h = handle.strip("._-").lower()
+    # If it still embeds the platform name (misread "onlyfans.com/NAME"), keep
+    # the chunk after the last platform-ish run.
+    for v in variants:
+        vd = v.replace(" ", "")
+        if len(vd) >= 5 and vd in h:
+            tail = h.split(vd)[-1].strip("._-")
+            if len(tail) >= _MIN_HANDLE_LEN:
+                h = tail
+            break
+    h = re.sub(r"^(?:com|www|https?|ns)[._]*", "", h).strip("._-")
+    if len(h) < _MIN_HANDLE_LEN or h in _JUNK_HANDLES:
+        return None
+    if not re.search(r"[a-z]", h):        # must contain at least one letter
+        return None
+    for v in variants:                    # a misread of the platform name itself
+        vd = v.replace(" ", "")
+        if len(vd) >= 5 and difflib.SequenceMatcher(None, vd, h).ratio() >= 0.7:
+            return None
+    return h
+
+
+def _extract_handle(text, matched_variant, source_name):
+    """Best-effort creator handle near the matched source keyword, sanitized."""
+    candidates = []
     m = _HANDLE_RE.search(text)
     if m:
-        return m.group(1).strip("._")
+        candidates.append(m.group(1))
     v = re.escape(matched_variant.replace(" ", ""))
     m = re.search(v + r"\.?(?:com)?[/\s]+([a-z0-9_.]{3,30})", text)
     if m:
-        return m.group(1).strip("._")
-    parts = re.split(r"[|\-•·]", text)
+        candidates.append(m.group(1))
     dense_variant = matched_variant.replace(" ", "")
-    for part in parts:
+    for part in re.split(r"[|\-•·]", text):
         p = re.sub(r"[^a-z0-9_.]", "", part.strip())
         if p and dense_variant not in p and 3 <= len(p) <= 30:
-            return p.strip("._")
+            candidates.append(p)
+    for c in candidates:
+        cleaned = _clean_handle(c, source_name)
+        if cleaned:
+            return cleaned
     return None
 
 
@@ -495,7 +537,7 @@ def _scan_image(path, cfg):
                 m = _match_source(text, cfg["min_confidence"])
                 if m:
                     name, conf, variant = m
-                    handle = _extract_handle(text, variant)
+                    handle = _extract_handle(text, variant, name)
                     return {"source": name, "confidence": conf, "handle": handle,
                             "text": text.strip()}
     finally:
@@ -940,6 +982,27 @@ def op_reject(args):
     return {"ok": True}
 
 
+def op_reject_below(args):
+    """Bulk-reject every pending detection carrying fewer than `min_items`
+    items — a fast way to clear OCR-noise (mostly 1-item junk handles).
+    Optional `kinds` restricts to ['source'] and/or ['performer']."""
+    sc = _SERVER_CONNECTION
+    threshold = int(args.get("min_items") or 2)
+    kinds = args.get("kinds")
+    rejected = 0
+    for kind_tag, prefix in (("source", DETECTED_PREFIX),
+                             ("performer", DETECTED_PERF_PREFIX)):
+        if kinds and kind_tag not in kinds:
+            continue
+        for tag in _find_pending_tags(sc, prefix):
+            sc_c, _ = _tag_items_summary(sc, "scene", tag["id"], 1)
+            im_c, _ = _tag_items_summary(sc, "image", tag["id"], 1)
+            if sc_c + im_c < threshold:
+                _gql_data(sc, "mutation($i:ID!){tagDestroy(input:{id:$i})}", {"i": tag["id"]})
+                rejected += 1
+    return {"rejected": rejected, "min_items": threshold}
+
+
 def op_rename(args):
     """Rename a detection tag, preserving its 'Detected Source/Performer: ' prefix."""
     sc = _SERVER_CONNECTION
@@ -990,6 +1053,7 @@ ACTIONS = {
     "stats": _require_conn(op_stats),
     "pending": _require_conn(op_pending),
     "reject": _require_conn(op_reject),
+    "reject_below": _require_conn(op_reject_below),
     "rename": _require_conn(op_rename),
     "apply_one": _require_conn(op_apply_one),
 }
