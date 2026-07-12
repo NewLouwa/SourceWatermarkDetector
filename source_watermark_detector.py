@@ -308,10 +308,20 @@ def _load_stash_boxes(sc):
         return []
 
 
+# Below this handle length, only an EXACT key hit counts. For a 3-4 char key a
+# single spurious character is identity-changing yet still clears a 0.85 ratio
+# ('ava'/'java', 'kat'/'kate', 'joe'/'joey' all score 0.857), so fuzzy matching
+# on an OCR-derived short handle would auto-attribute an unrelated performer.
+_MIN_FUZZY_HANDLE_LEN = 5
+
+
 def _match_keys(handle_key, keys, min_ratio):
-    """(matched, ratio): exact key hit or best fuzzy ratio above threshold."""
+    """(matched, ratio): exact key hit, or best fuzzy ratio above threshold for
+    handles long enough that one stray character can't clear it."""
     if handle_key in keys:
         return True, 1.0
+    if len(handle_key) < _MIN_FUZZY_HANDLE_LEN:
+        return False, 0.0
     best = 0.0
     for k in keys:
         r = difflib.SequenceMatcher(None, handle_key, k).ratio()
@@ -388,8 +398,12 @@ def _resolve_performer(source, handle, local_performers, boxes, min_ratio, cache
     key = _norm_key(handle)
     if not key or len(key) < 3:
         return None
-    if key in cache:
-        return cache[key]
+    # Cache per (source, handle): resolution depends on the source's URL
+    # template, so a None cached under one source must not suppress an exact
+    # creator-URL hit under another source that shares the same handle.
+    ckey = (_SOURCE_URL_TEMPLATES.get(source), key)
+    if ckey in cache:
+        return cache[ckey]
 
     result, best = None, 0.0
     for p in local_performers:
@@ -417,7 +431,7 @@ def _resolve_performer(source, handle, local_performers, boxes, min_ratio, cache
             if result:
                 break  # first box with a hit wins (StashDB before TPDB)
 
-    cache[key] = result
+    cache[ckey] = result
     return result
 
 
@@ -776,14 +790,16 @@ def action_task_apply(args):
             studio_name = tag["name"][len(DETECTED_PREFIX):]
             studio_id = _find_or_create_studio(sc, studio_name)
             for kind in ("scene", "image"):
-                # Studio is exclusive: only set it where none exists yet.
+                # Studio is exclusive: only set it where none exists yet. One
+                # bulk mutation per kind (scalar studio_id) — not N per-item
+                # updates — so a creator with hundreds of files is one round-trip.
                 ids = _items_with_tag(sc, kind, tag["id"], only_studioless=True)
-                mut = "sceneUpdate" if kind == "scene" else "imageUpdate"
-                itype = "SceneUpdateInput" if kind == "scene" else "ImageUpdateInput"
-                for iid in ids:
+                if ids:
+                    mut = "bulkSceneUpdate" if kind == "scene" else "bulkImageUpdate"
+                    itype = "BulkSceneUpdateInput" if kind == "scene" else "BulkImageUpdateInput"
                     _gql_data(sc,
                         f"mutation($i:{itype}!){{{mut}(input:$i){{id}}}}",
-                        {"i": {"id": iid, "studio_id": studio_id}})
+                        {"i": {"ids": [str(i) for i in ids], "studio_id": str(studio_id)}})
                 if kind == "scene":
                     scenes_done += len(ids)
                 else:
