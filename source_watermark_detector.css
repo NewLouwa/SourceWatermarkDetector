@@ -140,3 +140,29 @@
 /* nav menu entry (matches Stash's nav-link) */
 .swd-menu-link { display: flex; align-items: center; gap: .5rem; cursor: pointer; }
 .swd-menu-label { margin-left: .1rem; }
+
+/* Keep outlined actions readable on Stash and Ember surfaces. */
+.swd-page .btn-outline-secondary,
+.swd-page .btn-outline-primary,
+.swd-page .btn-outline-info,
+.swd-page .btn-outline-danger {
+  color: inherit;
+  border-color: rgba(160, 180, 195, .7);
+}
+.swd-page .btn-outline-danger { color: #ff9a9f; border-color: currentColor; }
+.swd-page .btn[class*="btn-outline-"]:is(:hover, :focus-visible, :active) {
+  color: inherit;
+  background-color: rgba(128, 128, 128, .22);
+}
+.swd-page .btn-outline-danger:is(:hover, :focus-visible, :active) {
+  background-color: rgba(220, 53, 69, .28);
+}
+.swd-page .btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+.swd-card-count .swd-sub { opacity: 1; }
+.swd-stat-sub, .swd-set-help, .swd-note { opacity: .8; }
+
+@media (max-width: 360px) {
+  .swd-page { padding-inline: .5rem; }
+  .swd-toolbar { gap: .4rem; }
+}

@@ -395,5 +395,5 @@
     });
   } catch (ex) { console.error(`${LOG} menu patch failed`, ex); }
 
-  console.log(`${LOG} plugin loaded (v0.3.1)`);
+  console.log(`${LOG} plugin loaded (v0.3.2)`);
 })();

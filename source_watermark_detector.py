@@ -38,7 +38,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 PLUGIN_ID = "source_watermark_detector"
 LOG_PREFIX = "[srcwm]"
 CHECKED_TAG = "Source Scan: Checked"
